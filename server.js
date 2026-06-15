@@ -4,31 +4,30 @@ const QRCode = require("qrcode");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { google } = require("googleapis");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Este enlace será usado para generar los QR.
-// Cuando esté publicado, los QR saldrán así:
-// https://vriunap.pe/ciproasig-certificados/pdf/CODIGO
-const BASE_URL = process.env.BASE_URL || "https://vriunap.pe/ciproasig-certificados";
+// Para Render usa BASE_URL desde Environment.
+// Para prueba queda así:
+const BASE_URL = process.env.BASE_URL || "https://ciproasig-certificados.onrender.com";
 
-// Usuario y contraseña del panel privado.
 const ADMIN_USER = process.env.ADMIN_USER || "unapuno";
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "123456";
 
-// Carpetas y archivo de datos
+// Google Drive
+const GOOGLE_DRIVE_FOLDER_ID = process.env.GOOGLE_DRIVE_FOLDER_ID || "";
+const GOOGLE_SERVICE_ACCOUNT_JSON = process.env.GOOGLE_SERVICE_ACCOUNT_JSON || "";
+
+// Carpetas locales temporales
 const dataDir = path.join(__dirname, "data");
 const dataFile = path.join(dataDir, "certificados.json");
-const certDir = path.join(__dirname, "uploads", "certificados");
-const qrDir = path.join(__dirname, "uploads", "qr");
+const tempDir = path.join(__dirname, "uploads", "temp");
 
-// Crear carpetas necesarias si no existen
 fs.mkdirSync(dataDir, { recursive: true });
-fs.mkdirSync(certDir, { recursive: true });
-fs.mkdirSync(qrDir, { recursive: true });
+fs.mkdirSync(tempDir, { recursive: true });
 
-// Crear archivo de datos si no existe
 if (!fs.existsSync(dataFile)) {
   fs.writeFileSync(dataFile, "[]", "utf8");
 }
@@ -36,16 +35,157 @@ if (!fs.existsSync(dataFile)) {
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
-app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+
+// ---------- Google Drive ----------
+let drive = null;
+let driveDataFileId = null;
+
+function usarGoogleDrive() {
+  return Boolean(GOOGLE_DRIVE_FOLDER_ID && GOOGLE_SERVICE_ACCOUNT_JSON);
+}
+
+function crearDriveClient() {
+  if (!usarGoogleDrive()) {
+    console.log("Google Drive no configurado. Se usará almacenamiento local temporal.");
+    return null;
+  }
+
+  let credentials;
+
+  try {
+    credentials = JSON.parse(GOOGLE_SERVICE_ACCOUNT_JSON);
+  } catch (error) {
+    console.error("Error leyendo GOOGLE_SERVICE_ACCOUNT_JSON:", error.message);
+    throw new Error("GOOGLE_SERVICE_ACCOUNT_JSON no es un JSON válido.");
+  }
+
+  const auth = new google.auth.GoogleAuth({
+    credentials,
+    scopes: ["https://www.googleapis.com/auth/drive"]
+  });
+
+  return google.drive({ version: "v3", auth });
+}
+
+async function buscarArchivoDrive(nombre) {
+  if (!drive) return null;
+
+  const res = await drive.files.list({
+    q: `'${GOOGLE_DRIVE_FOLDER_ID}' in parents and name='${nombre}' and trashed=false`,
+    fields: "files(id, name)",
+    spaces: "drive"
+  });
+
+  return res.data.files && res.data.files.length > 0 ? res.data.files[0] : null;
+}
+
+async function inicializarDatosDesdeDrive() {
+  drive = crearDriveClient();
+
+  if (!drive) return;
+
+  const archivo = await buscarArchivoDrive("certificados.json");
+
+  if (!archivo) {
+    const contenidoInicial = "[]";
+
+    const creado = await drive.files.create({
+      requestBody: {
+        name: "certificados.json",
+        parents: [GOOGLE_DRIVE_FOLDER_ID],
+        mimeType: "application/json"
+      },
+      media: {
+        mimeType: "application/json",
+        body: require("stream").Readable.from([contenidoInicial])
+      },
+      fields: "id"
+    });
+
+    driveDataFileId = creado.data.id;
+    fs.writeFileSync(dataFile, contenidoInicial, "utf8");
+    console.log("certificados.json creado en Google Drive.");
+    return;
+  }
+
+  driveDataFileId = archivo.id;
+
+  const res = await drive.files.get(
+    { fileId: driveDataFileId, alt: "media" },
+    { responseType: "stream" }
+  );
+
+  const chunks = [];
+
+  await new Promise((resolve, reject) => {
+    res.data.on("data", chunk => chunks.push(chunk));
+    res.data.on("end", resolve);
+    res.data.on("error", reject);
+  });
+
+  const contenido = Buffer.concat(chunks).toString("utf8").trim() || "[]";
+  fs.writeFileSync(dataFile, contenido, "utf8");
+
+  console.log("certificados.json descargado desde Google Drive.");
+}
+
+async function subirPdfADrive(rutaLocal, nombreArchivo) {
+  if (!drive) {
+    return {
+      driveFileId: null,
+      driveFileName: nombreArchivo
+    };
+  }
+
+  const creado = await drive.files.create({
+    requestBody: {
+      name: nombreArchivo,
+      parents: [GOOGLE_DRIVE_FOLDER_ID],
+      mimeType: "application/pdf"
+    },
+    media: {
+      mimeType: "application/pdf",
+      body: fs.createReadStream(rutaLocal)
+    },
+    fields: "id, name"
+  });
+
+  return {
+    driveFileId: creado.data.id,
+    driveFileName: creado.data.name
+  };
+}
+
+async function guardarDatosEnDrive() {
+  if (!drive || !driveDataFileId) return;
+
+  const contenido = fs.readFileSync(dataFile, "utf8");
+
+  await drive.files.update({
+    fileId: driveDataFileId,
+    media: {
+      mimeType: "application/json",
+      body: require("stream").Readable.from([contenido])
+    }
+  });
+}
+
+async function eliminarArchivoDrive(fileId) {
+  if (!drive || !fileId) return;
+
+  try {
+    await drive.files.delete({ fileId });
+  } catch (error) {
+    console.error("No se pudo eliminar archivo de Drive:", error.message);
+  }
+}
 
 // ---------- Utilidades ----------
 function leerCertificados() {
   try {
     if (!fs.existsSync(dataFile)) return [];
     const contenido = fs.readFileSync(dataFile, "utf8").trim();
-
     if (!contenido) return [];
-
     return JSON.parse(contenido);
   } catch (error) {
     console.error("Error leyendo certificados.json:", error);
@@ -53,8 +193,9 @@ function leerCertificados() {
   }
 }
 
-function guardarCertificados(data) {
+async function guardarCertificados(data) {
   fs.writeFileSync(dataFile, JSON.stringify(data, null, 2), "utf8");
+  await guardarDatosEnDrive();
 }
 
 function limpiarTexto(texto) {
@@ -100,16 +241,15 @@ function requireAdmin(req, res, next) {
   return res.status(401).send("Acceso restringido.");
 }
 
-// ---------- Subida de PDFs ----------
+// ---------- Subida temporal ----------
 const storage = multer.diskStorage({
   destination: function (req, file, cb) {
-    cb(null, certDir);
+    cb(null, tempDir);
   },
   filename: function (req, file, cb) {
     const ext = path.extname(file.originalname).toLowerCase();
     const base = path.basename(file.originalname, ext);
     const nombreSeguro = limpiarNombreArchivo(base) || "certificado";
-
     cb(null, Date.now() + "_" + nombreSeguro + ext);
   }
 });
@@ -162,26 +302,45 @@ app.get("/certificado/:codigo", (req, res) => {
   res.send(paginaPublica(cert));
 });
 
-app.get("/descargar/:codigo", (req, res) => {
+app.get("/qr/:codigo", async (req, res) => {
   const codigo = limpiarCodigo(req.params.codigo);
-  const certificados = leerCertificados();
-  const cert = certificados.find(c => c.codigo.toUpperCase() === codigo);
+  const urlPublica = `${BASE_URL}/pdf/${codigo}`;
 
-  if (!cert) {
-    return res.status(404).send("Certificado no encontrado.");
+  try {
+    const buffer = await QRCode.toBuffer(urlPublica, {
+      width: 900,
+      margin: 2
+    });
+
+    res.setHeader("Content-Type", "image/png");
+    res.setHeader("Content-Disposition", `inline; filename="${codigo}.png"`);
+    res.send(buffer);
+  } catch (error) {
+    console.error("Error generando QR:", error);
+    res.status(500).send("No se pudo generar el QR.");
   }
-
-  const pdfPath = path.join(certDir, cert.archivoPdf);
-
-  if (!fs.existsSync(pdfPath)) {
-    return res.status(404).send("El archivo PDF no existe en el servidor.");
-  }
-
-  const nombreDescarga = `${cert.codigo}_${limpiarNombreArchivo(cert.nombre)}.pdf`;
-  res.download(pdfPath, nombreDescarga);
 });
 
-app.get("/pdf/:codigo", (req, res) => {
+app.get("/descargar-qr/:codigo", async (req, res) => {
+  const codigo = limpiarCodigo(req.params.codigo);
+  const urlPublica = `${BASE_URL}/pdf/${codigo}`;
+
+  try {
+    const buffer = await QRCode.toBuffer(urlPublica, {
+      width: 900,
+      margin: 2
+    });
+
+    res.setHeader("Content-Type", "image/png");
+    res.setHeader("Content-Disposition", `attachment; filename="${codigo}_QR.png"`);
+    res.send(buffer);
+  } catch (error) {
+    console.error("Error descargando QR:", error);
+    res.status(500).send("No se pudo descargar el QR.");
+  }
+});
+
+app.get("/pdf/:codigo", async (req, res) => {
   const codigo = limpiarCodigo(req.params.codigo);
   const certificados = leerCertificados();
   const cert = certificados.find(c => c.codigo.toUpperCase() === codigo);
@@ -190,19 +349,67 @@ app.get("/pdf/:codigo", (req, res) => {
     return res.status(404).send("Certificado no encontrado.");
   }
 
-  const pdfPath = path.join(certDir, cert.archivoPdf);
+  try {
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `inline; filename="${cert.codigo}_${limpiarNombreArchivo(cert.nombre)}.pdf"`
+    );
 
-  if (!fs.existsSync(pdfPath)) {
-    return res.status(404).send("El archivo PDF no existe en el servidor.");
+    if (drive && cert.driveFileId) {
+      const driveRes = await drive.files.get(
+        { fileId: cert.driveFileId, alt: "media" },
+        { responseType: "stream" }
+      );
+
+      driveRes.data
+        .on("error", error => {
+          console.error("Error leyendo PDF desde Drive:", error);
+          if (!res.headersSent) res.status(500).send("Error leyendo PDF desde Google Drive.");
+        })
+        .pipe(res);
+
+      return;
+    }
+
+    return res.status(404).send("El PDF no tiene archivo guardado en Google Drive.");
+  } catch (error) {
+    console.error("Error abriendo PDF:", error);
+    res.status(500).send("Error abriendo PDF: " + error.message);
+  }
+});
+
+app.get("/descargar/:codigo", async (req, res) => {
+  const codigo = limpiarCodigo(req.params.codigo);
+  const certificados = leerCertificados();
+  const cert = certificados.find(c => c.codigo.toUpperCase() === codigo);
+
+  if (!cert) {
+    return res.status(404).send("Certificado no encontrado.");
   }
 
-  res.setHeader("Content-Type", "application/pdf");
-  res.setHeader(
-    "Content-Disposition",
-    `inline; filename="${cert.codigo}_${limpiarNombreArchivo(cert.nombre)}.pdf"`
-  );
+  try {
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${cert.codigo}_${limpiarNombreArchivo(cert.nombre)}.pdf"`
+    );
 
-  res.sendFile(pdfPath);
+    if (drive && cert.driveFileId) {
+      const driveRes = await drive.files.get(
+        { fileId: cert.driveFileId, alt: "media" },
+        { responseType: "stream" }
+      );
+
+      driveRes.data.pipe(res);
+      return;
+    }
+
+    return res.status(404).send("El PDF no tiene archivo guardado en Google Drive.");
+  } catch (error) {
+    console.error("Error descargando PDF:", error);
+    res.status(500).send("Error descargando PDF: " + error.message);
+  }
 });
 
 // ---------- Panel privado ----------
@@ -211,9 +418,10 @@ app.get("/admin", requireAdmin, (req, res) => {
   res.send(paginaAdmin(certificados));
 });
 
-// Ruta corregida para subir PDF
 app.post("/admin/subir", requireAdmin, (req, res) => {
   upload.single("pdf")(req, res, async function (err) {
+    let rutaTemporal = "";
+
     try {
       if (err) {
         return res.status(400).send("Error al subir PDF: " + err.message);
@@ -226,48 +434,37 @@ app.post("/admin/subir", requireAdmin, (req, res) => {
       const horas = limpiarTexto(req.body.horas);
       const institucion = limpiarTexto(req.body.institucion);
 
-      if (!nombre) {
-        return res.status(400).send("Falta el nombre completo.");
-      }
-
-      if (!curso) {
-        return res.status(400).send("Falta el curso.");
-      }
-
-      if (!fecha) {
-        return res.status(400).send("Falta la fecha de emisión.");
-      }
+      if (!nombre) return res.status(400).send("Falta el nombre completo.");
+      if (!curso) return res.status(400).send("Falta el curso.");
+      if (!fecha) return res.status(400).send("Falta la fecha de emisión.");
 
       if (!req.file) {
         return res.status(400).send("No llegó el PDF. Revisa que hayas seleccionado un archivo PDF.");
       }
 
+      rutaTemporal = req.file.path;
+
       const certificados = leerCertificados();
 
       let codigo = limpiarCodigo(req.body.codigo || "");
-
-      if (!codigo) {
-        codigo = generarCodigo();
-      }
+      if (!codigo) codigo = generarCodigo();
 
       const existe = certificados.some(c => c.codigo.toUpperCase() === codigo);
 
       if (existe) {
-        // Si el código ya existe, borramos el PDF recién subido para no dejar basura
-        const pdfSubido = path.join(certDir, req.file.filename);
-        if (fs.existsSync(pdfSubido)) fs.unlinkSync(pdfSubido);
-
+        if (fs.existsSync(rutaTemporal)) fs.unlinkSync(rutaTemporal);
         return res.status(400).send("Ese código ya existe. Usa otro código.");
       }
 
-      const urlPublica = `${BASE_URL}/pdf/${codigo}`;
-      const qrFile = `${codigo}.png`;
-      const qrPath = path.join(qrDir, qrFile);
+      const nombrePdfDrive = `${codigo}_${limpiarNombreArchivo(nombre)}.pdf`;
 
-      await QRCode.toFile(qrPath, urlPublica, {
-        width: 900,
-        margin: 2
-      });
+      const archivoDrive = await subirPdfADrive(rutaTemporal, nombrePdfDrive);
+
+      if (fs.existsSync(rutaTemporal)) {
+        fs.unlinkSync(rutaTemporal);
+      }
+
+      const urlPublica = `${BASE_URL}/pdf/${codigo}`;
 
       const nuevo = {
         codigo,
@@ -277,37 +474,37 @@ app.post("/admin/subir", requireAdmin, (req, res) => {
         fecha,
         horas,
         institucion,
-        archivoPdf: req.file.filename,
-        qr: qrFile,
+        driveFileId: archivoDrive.driveFileId,
+        driveFileName: archivoDrive.driveFileName,
         urlPublica,
         creadoEn: new Date().toISOString()
       };
 
       certificados.unshift(nuevo);
-      guardarCertificados(certificados);
+      await guardarCertificados(certificados);
 
       res.redirect("/admin");
     } catch (error) {
       console.error("Error al subir certificado:", error);
+
+      if (rutaTemporal && fs.existsSync(rutaTemporal)) {
+        fs.unlinkSync(rutaTemporal);
+      }
+
       res.status(500).send("Error al subir certificado: " + error.message);
     }
   });
 });
 
-app.post("/admin/eliminar/:codigo", requireAdmin, (req, res) => {
+app.post("/admin/eliminar/:codigo", requireAdmin, async (req, res) => {
   const codigo = limpiarCodigo(req.params.codigo);
   let certificados = leerCertificados();
   const cert = certificados.find(c => c.codigo.toUpperCase() === codigo);
 
   if (cert) {
-    const pdfPath = path.join(certDir, cert.archivoPdf);
-    const qrPath = path.join(qrDir, cert.qr);
-
-    if (fs.existsSync(pdfPath)) fs.unlinkSync(pdfPath);
-    if (fs.existsSync(qrPath)) fs.unlinkSync(qrPath);
-
+    await eliminarArchivoDrive(cert.driveFileId);
     certificados = certificados.filter(c => c.codigo.toUpperCase() !== codigo);
-    guardarCertificados(certificados);
+    await guardarCertificados(certificados);
   }
 
   res.redirect("/admin");
@@ -359,12 +556,13 @@ function paginaPublica(cert, error = "") {
         <p><strong>Fecha de emisión:</strong> ${cert.fecha}</p>
         ${cert.horas ? `<p><strong>Horas:</strong> ${cert.horas}</p>` : ""}
         ${cert.institucion ? `<p><strong>Institución:</strong> ${cert.institucion}</p>` : ""}
-        <a class="boton" href="/descargar/${cert.codigo}">Descargar certificado PDF</a>
+        <a class="boton" href="/pdf/${cert.codigo}" target="_blank">Abrir certificado PDF</a>
+        <a class="boton secundario" href="/descargar/${cert.codigo}">Descargar certificado PDF</a>
       </div>
 
       <div class="qr-box">
-        <img src="/uploads/qr/${cert.qr}" alt="Código QR del certificado">
-        <a class="boton secundario" href="/uploads/qr/${cert.qr}" download>Descargar QR</a>
+        <img src="/qr/${cert.codigo}" alt="Código QR del certificado">
+        <a class="boton secundario" href="/descargar-qr/${cert.codigo}">Descargar QR</a>
       </div>
     </section>
   </main>
@@ -383,7 +581,7 @@ function paginaAdmin(certificados) {
         <a href="/pdf/${cert.codigo}" target="_blank">Abrir PDF</a>
         <a href="/certificado/${cert.codigo}" target="_blank">Verificación</a>
         <a href="/descargar/${cert.codigo}">Descargar</a>
-        <a href="/uploads/qr/${cert.qr}" download>QR</a>
+        <a href="/descargar-qr/${cert.codigo}">QR</a>
         <form method="POST" action="/admin/eliminar/${cert.codigo}" onsubmit="return confirm('¿Eliminar certificado?')" style="display:inline;">
           <button class="mini peligro" type="submit">Eliminar</button>
         </form>
@@ -477,10 +675,16 @@ app.use((err, req, res, next) => {
   res.status(400).send(err.message || "Ocurrió un error.");
 });
 
-app.listen(PORT, () => {
-  console.log(`Servidor local iniciado en http://localhost:${PORT}`);
-  console.log(`Panel local: http://localhost:${PORT}/admin`);
-  console.log(`URL usada para QR: ${BASE_URL}`);
-  console.log(`Usuario: ${ADMIN_USER}`);
-  console.log(`Contraseña: ${ADMIN_PASSWORD}`);
-});
+inicializarDatosDesdeDrive()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log(`Servidor iniciado en puerto ${PORT}`);
+      console.log(`Panel: ${BASE_URL}/admin`);
+      console.log(`URL usada para QR: ${BASE_URL}`);
+      console.log(`Google Drive: ${drive ? "ACTIVADO" : "NO ACTIVADO"}`);
+    });
+  })
+  .catch(error => {
+    console.error("Error iniciando sistema:", error);
+    process.exit(1);
+  });
