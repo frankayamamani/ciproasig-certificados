@@ -18,8 +18,9 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "123456";
 
 // Google Drive
 const GOOGLE_DRIVE_FOLDER_ID = process.env.GOOGLE_DRIVE_FOLDER_ID || "";
-const GOOGLE_SERVICE_ACCOUNT_JSON = process.env.GOOGLE_SERVICE_ACCOUNT_JSON || "";
-
+const GOOGLE_OAUTH_CLIENT_ID = process.env.GOOGLE_OAUTH_CLIENT_ID || "";
+const GOOGLE_OAUTH_CLIENT_SECRET = process.env.GOOGLE_OAUTH_CLIENT_SECRET || "";
+const GOOGLE_OAUTH_REFRESH_TOKEN = process.env.GOOGLE_OAUTH_REFRESH_TOKEN || "";
 // Carpetas locales temporales
 const dataDir = path.join(__dirname, "data");
 const dataFile = path.join(dataDir, "certificados.json");
@@ -41,30 +42,34 @@ let drive = null;
 let driveDataFileId = null;
 
 function usarGoogleDrive() {
-  return Boolean(GOOGLE_DRIVE_FOLDER_ID && GOOGLE_SERVICE_ACCOUNT_JSON);
+  return Boolean(
+    GOOGLE_DRIVE_FOLDER_ID &&
+    GOOGLE_OAUTH_CLIENT_ID &&
+    GOOGLE_OAUTH_CLIENT_SECRET &&
+    GOOGLE_OAUTH_REFRESH_TOKEN
+  );
 }
 
 function crearDriveClient() {
   if (!usarGoogleDrive()) {
-    console.log("Google Drive no configurado. Se usará almacenamiento local temporal.");
+    console.log("Google Drive OAuth no configurado. Se usará almacenamiento local temporal.");
     return null;
   }
 
-  let credentials;
+  const oauth2Client = new google.auth.OAuth2(
+    GOOGLE_OAUTH_CLIENT_ID,
+    GOOGLE_OAUTH_CLIENT_SECRET,
+    "https://developers.google.com/oauthplayground"
+  );
 
-  try {
-    credentials = JSON.parse(GOOGLE_SERVICE_ACCOUNT_JSON);
-  } catch (error) {
-    console.error("Error leyendo GOOGLE_SERVICE_ACCOUNT_JSON:", error.message);
-    throw new Error("GOOGLE_SERVICE_ACCOUNT_JSON no es un JSON válido.");
-  }
-
-  const auth = new google.auth.GoogleAuth({
-    credentials,
-    scopes: ["https://www.googleapis.com/auth/drive"]
+  oauth2Client.setCredentials({
+    refresh_token: GOOGLE_OAUTH_REFRESH_TOKEN
   });
 
-  return google.drive({ version: "v3", auth });
+  return google.drive({
+    version: "v3",
+    auth: oauth2Client
+  });
 }
 
 async function buscarArchivoDrive(nombre) {
