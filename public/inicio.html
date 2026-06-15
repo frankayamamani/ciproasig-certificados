@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>Verificar certificado</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="contenedor">
+    <section class="hero">
+      <p class="etiqueta">Consulta pública</p>
+      <h1>Verificación de certificados</h1>
+      <p>Escanea el QR del certificado o ingresa el código para verificar y descargar el PDF.</p>
+    </section>
+
+    <section class="tarjeta centro">
+      <h2>Buscar certificado</h2>
+      <form action="/buscar" method="GET" class="buscador">
+        <input name="codigo" placeholder="Ejemplo: CERT-2026-001" required>
+        <button type="submit">Verificar</button>
+      </form>
+      <p class="nota">El código aparece en el certificado o se obtiene al escanear el QR.</p>
+    </section>
+  </main>
+</body>
+</html>
