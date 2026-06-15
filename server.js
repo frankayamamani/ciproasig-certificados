@@ -380,7 +380,7 @@ function paginaAdmin(certificados) {
       <td>${cert.curso}</td>
       <td>${cert.fecha}</td>
       <td>
-        <a href="${cert.urlPublica}" target="_blank">Abrir PDF</a>
+        <a href="/pdf/${cert.codigo}" target="_blank">Abrir PDF</a>
         <a href="/certificado/${cert.codigo}" target="_blank">Verificación</a>
         <a href="/descargar/${cert.codigo}">Descargar</a>
         <a href="/uploads/qr/${cert.qr}" download>QR</a>
